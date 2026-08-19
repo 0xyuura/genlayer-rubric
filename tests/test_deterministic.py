@@ -383,6 +383,75 @@ class PromptHardening(unittest.TestCase):
         self.assertEqual(caught.exception.message, "FINDING_QUOTE_NOT_GROUNDED")
 
 
+class WebEvidenceAgreement(unittest.TestCase):
+    """The gate that decides whether two validators fetched the same page.
+
+    Added when the rubric learned to judge a page nobody controls. It has to be
+    tolerant of noise and intolerant of a page that now says something else,
+    and it has to reach that verdict without a model.
+    """
+
+    page = """
+    <html><head><style>.a{color:red}</style>
+    <script>var seed = 918273;</script></head>
+    <!-- editorial note, not content -->
+    <body><h1>Grant terms</h1>
+    <p>The award is 18,000 USD and runs for six months.</p>
+    <span class="ad" id="slot-4471">sponsored</span></body></html>
+    """
+
+    def test_strips_markup_scripts_and_comments(self):
+        out = rb.canonical_text(self.page, 6000)
+        self.assertIn("the award is 18,000 usd and runs for six months.", out)
+        self.assertNotIn("color", out)
+        self.assertNotIn("editorial note", out)
+        self.assertNotIn("918273", out)
+
+    def test_is_idempotent(self):
+        once = rb.canonical_text(self.page, 6000)
+        self.assertEqual(once, rb.canonical_text(once, 6000))
+
+    def test_page_noise_still_clears_the_gate(self):
+        other = self.page.replace("slot-4471", "slot-9902").replace("918273", "774411")
+        score = rb.similarity_pct(
+            rb.canonical_text(self.page, 6000), rb.canonical_text(other, 6000), rb.SHINGLE_SIZE
+        )
+        self.assertGreaterEqual(score, rb.SIMILARITY_GATE)
+
+    def test_a_rewritten_fact_does_not(self):
+        edited = self.page.replace("18,000 USD and runs for six months", "90,000 USD and runs for four years")
+        score = rb.similarity_pct(
+            rb.canonical_text(self.page, 6000), rb.canonical_text(edited, 6000), rb.SHINGLE_SIZE
+        )
+        self.assertLess(score, rb.SIMILARITY_GATE)
+
+    def test_reordered_content_is_not_identical(self):
+        a = "the award is 18,000 usd and runs for six months"
+        b = "runs for six months and the award is 18,000 usd"
+        self.assertLess(rb.similarity_pct(a, b, rb.SHINGLE_SIZE), 100)
+
+    def test_identical_text_scores_full_marks(self):
+        a = rb.canonical_text(self.page, 6000)
+        self.assertEqual(rb.similarity_pct(a, a, rb.SHINGLE_SIZE), 100)
+
+    def test_an_empty_page_shares_nothing_with_a_real_one(self):
+        self.assertEqual(rb.similarity_pct("", "the award is 18,000 usd", rb.SHINGLE_SIZE), 0)
+
+    def test_the_gate_is_integer_arithmetic(self):
+        score = rb.similarity_pct("a b c d e", "a b c d f", rb.SHINGLE_SIZE)
+        self.assertIsInstance(score, int)
+
+    def test_a_thin_page_would_be_rejected_before_the_rubric_runs(self):
+        self.assertLess(len(rb.canonical_text("<html><body></body></html>", 6000)), rb.MIN_SUBJECT_CHARS)
+
+    def test_grounding_uses_the_canonical_text_the_model_was_given(self):
+        # The quote check runs against the same string handed to the model, so
+        # a citation lifted from the page still grounds after canonicalisation.
+        evidence = rb.canonical_text(self.page, 6000)
+        raw = {"results": [{"rule": 0, "compliant": False, "quote": "the award is 18,000 usd"}]}
+        self.assertEqual(rb.parse_assessment(raw, evidence, 1)["bits"], "0")
+
+
 class ConsensusRoundTrip(unittest.TestCase):
     """The exact sequence a validator runs, without a model or a network."""
 
