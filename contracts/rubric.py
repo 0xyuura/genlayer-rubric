@@ -76,6 +76,13 @@ MIN_SUBJECT_CHARS = 40    # below this there is nothing to judge
 ADVISORY_HAMMING = 1      # advisory bits two validators may differ on
 ID_CHARS = 64
 
+# Applying the rubric to a page nobody controls adds a second nondeterministic
+# step, and it needs its own equivalence rule. Two validators fetching the same
+# URL never get identical bytes, so agreement on the evidence is decided by a
+# tolerant deterministic gate before the rubric runs at all.
+SHINGLE_SIZE = 4          # word n-gram width for the fetch agreement gate
+SIMILARITY_GATE = 82      # percent of shingles two fetches must share
+
 
 # ---------------------------------------------------------------------------
 # Deterministic layer. Every function below must be pure: same input, same
@@ -101,6 +108,64 @@ def normalise(raw: str, limit: int) -> str:
 
 def sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_SCRIPTS = re.compile(r"<(script|style|noscript)\b[^>]*>.*?</\1>", re.S | re.I)
+_COMMENTS = re.compile(r"<!--.*?-->", re.S)
+_TAGS = re.compile(r"<[^>]+>")
+_KEEP = re.compile(r"[^a-z0-9 .,%:/$-]")
+
+_ENTITIES = (
+    ("&nbsp;", " "),
+    ("&amp;", "&"),
+    ("&quot;", " "),
+    ("&#39;", " "),
+    ("&lt;", " "),
+    ("&gt;", " "),
+)
+
+
+def canonical_text(raw: str, limit: int) -> str:
+    """Reduce a rendered page to a stable comparable form.
+
+    Aggressive on purpose, and much harsher than `normalise`. A page is not
+    text somebody wrote for this contract: casing, markup and punctuation are
+    exactly the parts that differ between two fetches while carrying no meaning
+    for a rule. Digits and currency survive because rules are often about them.
+    """
+    body = _COMMENTS.sub(" ", raw)
+    body = _SCRIPTS.sub(" ", body)
+    body = _TAGS.sub(" ", body)
+    for entity, replacement in _ENTITIES:
+        body = body.replace(entity, replacement)
+    body = body.lower()
+    body = _KEEP.sub(" ", body)
+    body = _SPACES.sub(" ", body).strip()
+    return body[:limit]
+
+
+def shingles(text: str, width: int) -> set:
+    """Word n-grams. Order sensitive, so reordered content does not pass."""
+    words = text.split(" ")
+    if len(words) < width:
+        return {text} if text else set()
+    return {" ".join(words[i:i + width]) for i in range(len(words) - width + 1)}
+
+
+def similarity_pct(left: str, right: str, width: int) -> int:
+    """Jaccard similarity of two shingle sets, as an integer percent.
+
+    Integer arithmetic only. Floats are a bad idea anywhere a comparison
+    decides consensus.
+    """
+    a = shingles(left, width)
+    b = shingles(right, width)
+    if not a and not b:
+        return 100
+    union = len(a | b)
+    if union == 0:
+        return 0
+    return (len(a & b) * 100) // union
 
 
 def policy_fingerprint(rules: list) -> str:
@@ -347,6 +412,7 @@ class Rule:
 @allow_storage
 @dataclass
 class Decision:
+    source_url: str          # empty when the subject was submitted as text
     subject_hash: str
     subject_excerpt: str
     bits: str
@@ -477,9 +543,69 @@ class Rubric(gl.Contract):
 
     # -- public API --------------------------------------------------------
 
+    def _agree_on_evidence(self, source_url: str) -> str:
+        """Agree on what the page says, deterministically and without a model.
+
+        This runs before the rubric. Two validators fetching the same URL get
+        different bytes for reasons that have nothing to do with any rule: ads,
+        nonces, counters, personalisation, an edit between requests. `strict_eq`
+        would be the obvious choice here and it is the wrong one, because on a
+        real page it fails almost every time. A tolerant *deterministic*
+        equivalence is the missing middle, and it costs no model call.
+        """
+
+        def leader_fn() -> str:
+            page = gl.nondet.web.render(source_url, mode="html")
+            text = canonical_text(str(page), SUBJECT_CHARS)
+            if len(text) < MIN_SUBJECT_CHARS:
+                raise gl.vm.UserError("EVIDENCE_TOO_THIN")
+            return text
+
+        def validator_fn(leaders_res: gl.vm.Result) -> bool:
+            if not isinstance(leaders_res, gl.vm.Return):
+                # Agree only if the fetch fails the same way for us too, so a
+                # genuinely dead source does not rotate leaders forever.
+                try:
+                    leader_fn()
+                    return False
+                except gl.vm.UserError:
+                    return True
+                except Exception:
+                    return False
+
+            try:
+                mine = leader_fn()
+            except Exception:
+                return False
+
+            theirs = _leader_value(leaders_res)
+            if not isinstance(theirs, str):
+                return False
+            return similarity_pct(mine, theirs, SHINGLE_SIZE) >= SIMILARITY_GATE
+
+        return gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
+
+    @gl.public.write
+    def evaluate_source(self, decision_id: str, source_url: str) -> None:
+        """Apply the rubric to a page nobody controls.
+
+        Two nondeterministic steps, two different equivalence rules. The fetch
+        is agreed first by a tolerant deterministic gate with no model, and the
+        rubric then runs over the frozen evidence every validator provably saw,
+        where agreement is the bit vector comparison. Collapsing both into one
+        model comparison is what makes naive oracles flaky and expensive.
+        """
+        if not source_url.startswith("https://") or len(source_url) > 400:
+            raise gl.vm.UserError("SOURCE_URL_INVALID")
+        evidence = self._agree_on_evidence(source_url)
+        self._record(decision_id, evidence, source_url)
+
     @gl.public.write
     def evaluate(self, decision_id: str, subject: str) -> None:
         """Apply the rubric in force to one piece of text and record the result."""
+        self._record(decision_id, normalise(subject, SUBJECT_CHARS), "")
+
+    def _record(self, decision_id: str, text: str, source_url: str) -> None:
         if not decision_id or len(decision_id) > ID_CHARS:
             raise gl.vm.UserError("DECISION_ID_LENGTH")
         if decision_id in self.decisions:
@@ -489,7 +615,6 @@ class Rubric(gl.Contract):
         if not rules:
             raise gl.vm.UserError("RUBRIC_EMPTY")
 
-        text = normalise(subject, SUBJECT_CHARS)
         if len(text) < MIN_SUBJECT_CHARS:
             raise gl.vm.UserError("SUBJECT_TOO_THIN")
 
@@ -511,6 +636,7 @@ class Rubric(gl.Contract):
         ]
 
         self.decisions[decision_id] = Decision(
+            source_url=source_url,
             subject_hash=sha256_hex(text),
             subject_excerpt=text[:EXCERPT_CHARS],
             bits=str(payload["bits"]),
@@ -546,6 +672,13 @@ class Rubric(gl.Contract):
         return stored == policy_fingerprint(self._active_rules())
 
     @gl.public.view
+    def source_of(self, decision_id: str) -> str:
+        """The URL a decision was bound to, or empty when text was submitted."""
+        if decision_id not in self.decisions:
+            raise gl.vm.UserError("DECISION_NOT_FOUND")
+        return str(self.decisions[decision_id].source_url)
+
+    @gl.public.view
     def failing_rules(self, decision_id: str) -> str:
         """The violations, with their citations. The audit trail."""
         if decision_id not in self.decisions:
@@ -560,6 +693,7 @@ class Rubric(gl.Contract):
         record = self.decisions[decision_id]
         return json.dumps(
             {
+                "source_url": str(record.source_url),
                 "subject_hash": str(record.subject_hash),
                 "subject_excerpt": str(record.subject_excerpt),
                 "bits": str(record.bits),
@@ -605,6 +739,8 @@ class Rubric(gl.Contract):
             {
                 "advisory_allowance": int(self.advisory_allowance),
                 "advisory_hamming": ADVISORY_HAMMING,
+                "similarity_gate": SIMILARITY_GATE,
+                "shingle_size": SHINGLE_SIZE,
                 "max_rules": MAX_RULES,
                 "subject_chars": SUBJECT_CHARS,
                 "policy_version": int(self.policy_version),
